@@ -5,7 +5,8 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { PinInput, BackButton, Button, Avatar } from '../../../components/ui';
 import { useTheme } from '../../../hooks/useTheme';
-import { useAuth } from '../../../context';
+import { useAuth, useNotifications } from '../../../context';
+import { useRides } from '../../../hooks/useRides';
 import { supabase } from '../../../lib/supabase';
 import { getParticipantColor, getInitials } from '../../../utils/chatColors';
 import type { ChatParticipant } from '../../../hooks/useChats';
@@ -15,6 +16,8 @@ export default function SafetyPinScreen() {
   const { colors } = useTheme();
   const { id } = useLocalSearchParams<{ id: string }>();
   const { user } = useAuth();
+  const { removeRideNotifications } = useNotifications();
+  const { completeRide } = useRides();
 
   const [chat, setChat] = useState<any>(null);
   const [participants, setParticipants] = useState<ChatParticipant[]>([]);
@@ -35,6 +38,7 @@ export default function SafetyPinScreen() {
   const [verified, setVerified] = useState(false);
   const [error, setError] = useState('');
   const [verifiedUsers, setVerifiedUsers] = useState<Set<string>>(new Set());
+  const [initError, setInitError] = useState('');
 
   useEffect(() => {
     if (id) {
@@ -43,7 +47,11 @@ export default function SafetyPinScreen() {
   }, [id]);
 
   const initScreen = async () => {
-    if (!id || !user) return;
+    if (!id || !user) {
+      setInitError('Missing user or chat information.');
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
 
@@ -54,7 +62,10 @@ export default function SafetyPinScreen() {
         .eq('id', id)
         .single();
 
-      if (!chatData) return;
+      if (!chatData) {
+        setInitError('Chat not found.');
+        return;
+      }
 
       setChat(chatData);
       setRideId(chatData.ride_id);
@@ -125,8 +136,9 @@ export default function SafetyPinScreen() {
           setupDirectVerification(poster, chatData.ride_id);
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error initializing safety pin screen:', err);
+      setInitError(err?.message || 'Something went wrong loading the safety screen.');
     } finally {
       setLoading(false);
     }
@@ -166,6 +178,20 @@ export default function SafetyPinScreen() {
         accepted_at: new Date().toISOString(),
       });
     }
+
+    if (myRecord?.safety_pin_verified) {
+      const { data: otherRecord } = await supabase
+        .from('ride_participants')
+        .select('safety_pin_verified')
+        .eq('ride_id', rId)
+        .eq('user_id', otherParticipant.id)
+        .maybeSingle();
+
+      if (otherRecord?.safety_pin_verified) {
+        await completeRide(rId);
+        removeRideNotifications(rId);
+      }
+    }
   };
 
   const handleSelectParticipant = async (participant: ChatParticipant) => {
@@ -203,12 +229,23 @@ export default function SafetyPinScreen() {
     setError('');
 
     try {
-      const { data: otherRecord } = await supabase
+      if (!otherUserId) {
+        setError('Unable to identify your ride buddy. Please go back and try again.');
+        return;
+      }
+
+      const { data: otherRecord, error: fetchError } = await supabase
         .from('ride_participants')
         .select('safety_pin')
         .eq('ride_id', rideId)
         .eq('user_id', otherUserId)
         .maybeSingle();
+
+      if (fetchError) {
+        console.error('Error fetching buddy PIN:', fetchError);
+        setError('Something went wrong. Please try again.');
+        return;
+      }
 
       if (!otherRecord || !otherRecord.safety_pin) {
         setError('Your buddy has not opened their Safety PIN screen yet. Ask them to open it first.');
@@ -236,17 +273,32 @@ export default function SafetyPinScreen() {
         .maybeSingle();
 
       if (myRecord) {
-        await supabase
+        const { error: updateError } = await supabase
           .from('ride_participants')
           .update({
             safety_pin_verified: true,
             safety_pin_exchange_at: new Date().toISOString(),
           })
           .eq('id', myRecord.id);
+        if (updateError) throw updateError;
       }
 
       setVerified(true);
       setVerifiedUsers((prev) => new Set([...prev, otherUserId]));
+
+      // Check if the other user has also verified
+      const { data: otherParticipant } = await supabase
+        .from('ride_participants')
+        .select('safety_pin_verified')
+        .eq('ride_id', rideId)
+        .eq('user_id', otherUserId)
+        .maybeSingle();
+
+      if (otherParticipant?.safety_pin_verified) {
+        // Both users verified - mark ride as completed
+        await completeRide(rideId);
+        removeRideNotifications(rideId);
+      }
     } catch (err) {
       console.error('Error verifying PIN:', err);
       setError('Something went wrong. Please try again.');
@@ -256,11 +308,11 @@ export default function SafetyPinScreen() {
   };
 
   const handleContinueToRating = () => {
-    if (isPoster && showPicker) {
+    if (isPoster && hasMoreToVerify) {
       // Go back to picker to verify more people
       handleBackToPicker();
     } else {
-      router.push(`/complete?rideId=${rideId}&buddyName=${encodeURIComponent(buddyName)}`);
+      router.push(`/complete?rideId=${rideId}&buddyName=${encodeURIComponent(buddyName)}&buddyId=${otherUserId}`);
     }
   };
 
@@ -271,6 +323,20 @@ export default function SafetyPinScreen() {
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg.phone }}>
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <ActivityIndicator size="large" color={colors.accent.DEFAULT} />
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (initError) {
+    return (
+      <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg.phone }}>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 }}>
+          <Ionicons name="alert-circle" size={48} color={colors.red.DEFAULT} />
+          <Text style={{ color: colors.text.DEFAULT, fontSize: 16, textAlign: 'center', marginTop: 16 }}>{initError}</Text>
+          <View style={{ marginTop: 24 }}>
+            <Button title="Go Back" onPress={() => router.back()} />
+          </View>
         </View>
       </SafeAreaView>
     );
