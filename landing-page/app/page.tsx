@@ -2,16 +2,6 @@
 
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
-import { createClient } from "@supabase/supabase-js";
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-
-const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-  auth: {
-    persistSession: false,
-  },
-});
 
 interface WaitlistFormData {
   name: string;
@@ -42,6 +32,10 @@ export default function Home() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [heroError, setHeroError] = useState("");
   const [mainError, setMainError] = useState("");
+  const [issueFile, setIssueFile] = useState<File | null>(null);
+  const [issueUploading, setIssueUploading] = useState(false);
+  const [issueUploadUrl, setIssueUploadUrl] = useState("");
+  const [issueError, setIssueError] = useState("");
   const phoneRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -64,10 +58,11 @@ export default function Home() {
 
   const loadCount = async () => {
     try {
-      const { data, error } = await supabase.rpc("get_waitlist_count");
-      if (error) throw error;
-      if (typeof data === "number") {
-        setHeroCount(data);
+      const res = await fetch("/api/waitlist", { cache: "no-store" });
+      if (!res.ok) throw new Error(`Request failed: ${res.status}`);
+      const data = (await res.json()) as { count?: number };
+      if (typeof data.count === "number") {
+        setHeroCount(data.count);
       }
     } catch (error) {
       console.error("Failed to load count:", error);
@@ -88,30 +83,36 @@ const handleHeroWaitlist = async (e: React.FormEvent) => {
     setHeroError("");
 
     try {
-      const { error } = await supabase.from("waitlist").insert([
-        {
+      const res = await fetch("/api/waitlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           name: heroEmail.split("@")[0],
           email: heroEmail.toLowerCase().trim(),
           university: null,
           excited_about: null,
           consent: true,
-        },
-      ]);
+        }),
+      });
 
-      if (error) {
-        if (error.code === "23505") {
-          setHeroError("This email is already on the list!");
-          setHeroEmail("");
-        } else {
-          setHeroError("Something went wrong. Try again.");
-        }
+      if (res.status === 409) {
+        setHeroError("This email is already on the list!");
+        setHeroEmail("");
         return;
       }
 
+      if (!res.ok) {
+        setHeroError("Something went wrong. Try again.");
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { count?: number };
       setHeroSubmitted(true);
-      setHeroCount((c) => (c ?? 0) + 1);
+      setHeroCount((c) =>
+        typeof data.count === "number" ? data.count : (c ?? 0) + 1,
+      );
       showToast("Welcome aboard! Check your email for confirmation.");
-    } catch (error) {
+    } catch {
       setHeroError("Something went wrong. Try again.");
     } finally {
       setIsSubmitting(false);
@@ -130,39 +131,82 @@ const handleHeroWaitlist = async (e: React.FormEvent) => {
 setMainError("");
 
     try {
-      const { error } = await supabase.from("waitlist").insert([
-        {
+      const res = await fetch("/api/waitlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           name: mainFormData.name.trim(),
           email: mainFormData.email.toLowerCase().trim(),
           university: mainFormData.university || null,
           excited_about: mainFormData.excited_about.trim() || null,
           consent: mainFormData.consent,
-        },
-      ]);
+        }),
+      });
 
-      if (error) {
-        if (error.code === "23505") {
-          setMainError("This email is already on the list!");
-          setMainFormData({
-            name: "",
-            email: "",
-            university: "",
-            excited_about: "",
-            consent: false,
-          });
-        } else {
-          setMainError("Something went wrong. Try again.");
-        }
+      if (res.status === 409) {
+        setMainError("This email is already on the list!");
+        setMainFormData({
+          name: "",
+          email: "",
+          university: "",
+          excited_about: "",
+          consent: false,
+        });
         return;
       }
 
+      if (!res.ok) {
+        setMainError("Something went wrong. Try again.");
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { count?: number };
       setMainSubmitted(true);
-      setHeroCount((c) => (c ?? 0) + 1);
+      setHeroCount((c) =>
+        typeof data.count === "number" ? data.count : (c ?? 0) + 1,
+      );
       showToast("Welcome aboard! Check your email for confirmation.");
-    } catch (error) {
+    } catch {
       setMainError("Something went wrong. Try again.");
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleIssueUpload = async () => {
+    if (!issueFile) return;
+
+    setIssueUploading(true);
+    setIssueError("");
+    setIssueUploadUrl("");
+
+    try {
+      const form = new FormData();
+      form.append("file", issueFile);
+
+      const res = await fetch("/api/uploads", { method: "POST", body: form });
+      const data = (await res.json().catch(() => ({}))) as {
+        url?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.url) {
+        throw new Error(
+          data.error === "unsupported_type"
+            ? "Please choose a PNG, JPG, WEBP, or GIF image."
+            : data.error === "invalid_size"
+              ? "Screenshot must be 5 MB or smaller."
+              : "Upload failed. Try again.",
+        );
+      }
+
+      setIssueUploadUrl(data.url);
+    } catch (error) {
+      setIssueError(
+        error instanceof Error ? error.message : "Upload failed. Try again.",
+      );
+    } finally {
+      setIssueUploading(false);
     }
   };
 
@@ -567,6 +611,48 @@ setMainError("");
       <i className="fas fa-envelope" />
       rideshare2026.io@gmail.com
     </a>
+
+    <div className="mt-8 max-w-md mx-auto text-left">
+      <label htmlFor="issue-screenshot" className="block text-xs uppercase tracking-[1.5px] text-text3 font-bold mb-2">
+        Attach a screenshot (optional)
+      </label>
+      <div className="flex flex-col sm:flex-row gap-2">
+        <input
+          id="issue-screenshot"
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          onChange={(e) => {
+            setIssueFile(e.target.files?.[0] ?? null);
+            setIssueUploadUrl("");
+            setIssueError("");
+          }}
+          className="flex-1 text-sm text-text3 file:mr-3 file:rounded-lg file:border-0 file:bg-accent file:px-3 file:py-2 file:text-sm file:font-semibold file:text-black hover:file:bg-accent2"
+        />
+        <button
+          type="button"
+          onClick={handleIssueUpload}
+          disabled={!issueFile || issueUploading}
+          className="px-4 py-2 rounded-lg bg-accent text-black text-sm font-semibold hover:bg-accent2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {issueUploading ? "Uploading..." : "Upload"}
+        </button>
+      </div>
+      {issueError && <p className="text-red text-sm mt-2">{issueError}</p>}
+      {issueUploadUrl && (
+        <p className="text-sm text-text2 mt-2">
+          <i className="fas fa-check-circle text-accent" /> Screenshot uploaded.{" "}
+          <a
+            href={issueUploadUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-accent underline underline-offset-2 hover:text-accent2"
+          >
+            Open the link
+          </a>{" "}
+          and paste it into your email.
+        </p>
+      )}
+    </div>
   </div>
 </section>
 
